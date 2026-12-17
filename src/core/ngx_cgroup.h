@@ -5,106 +5,187 @@
 #include <ngx_core.h>
 
 static ngx_int_t
-ngx_cgroup_read_ll(const char *path, long long *val)
+ngx_cgroup_read_ll(u_char *path, off_t *val)
 {
-    FILE  *fp;
-    char   buf[64];
+    ngx_fd_t   fd;
+    ssize_t    n;
+    u_char     buf[64], *p, *end;
+    size_t     len;
+    off_t      num;
 
-    fp = fopen(path, "r");
-    if (fp == NULL) {
+    fd = ngx_open_file(path, NGX_FILE_RDONLY, NGX_FILE_OPEN, 0);
+    if (fd == NGX_INVALID_FILE) {
         return NGX_ERROR;
     }
 
-    if (fscanf(fp, "%63s", buf) != 1 || strcmp(buf, "max") == 0) {
-        fclose(fp);
+    n = ngx_read_fd(fd, buf, sizeof(buf) - 1);
+    (void) ngx_close_file(fd);
+
+    if (n <= 0) {
         return NGX_ERROR;
     }
 
-    fclose(fp);
-    *val = strtoll(buf, NULL, 10);
+    buf[n] = '\0';
 
-    return (*val > 0) ? NGX_OK : NGX_ERROR;
+    p = buf;
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') {
+        p++;
+    }
+
+    end = p;
+    while (*end != '\0' && *end != ' ' && *end != '\t'
+           && *end != '\n' && *end != '\r')
+    {
+        end++;
+    }
+
+    len = (size_t) (end - p);
+    if (len == 0 || (len == 3 && ngx_strncmp(p, "max", 3) == 0)) {
+        return NGX_ERROR;
+    }
+
+    num = ngx_atoof(p, len);
+    if (num == NGX_ERROR || num <= 0) {
+        return NGX_ERROR;
+    }
+
+    *val = num;
+
+    return NGX_OK;
 }
 
 static ngx_int_t
 ngx_cgroup_cpu_limit(ngx_int_t fallback)
 {
-    FILE       *fp;
-    char        line[512], path[1060], p_path[1060];
-    char       *nl, *c1, *c2, *ctrl, *cg;
-    long long   quota, period, cpus;
+    ngx_fd_t   fd, cfd;
+    ssize_t    n, cn;
+    u_char     buf[2048], cval[64];
+    u_char     path[1060], p_path[1060];
+    u_char    *line, *next, *c1, *c2, *ctrl, *cg, *qtok, *qend, *ptok, *pend;
+    off_t      quota, period, cpus;
 
     if (fallback <= 0) {
         fallback = 1;
     }
 
-    fp = fopen("/proc/self/cgroup", "r");
-    if (fp == NULL) {
+    fd = ngx_open_file((u_char *) "/proc/self/cgroup", NGX_FILE_RDONLY,
+                       NGX_FILE_OPEN, 0);
+    if (fd == NGX_INVALID_FILE) {
         return fallback;
     }
 
+    n = ngx_read_fd(fd, buf, sizeof(buf) - 1);
+    (void) ngx_close_file(fd);
+
+    if (n <= 0) {
+        return fallback;
+    }
+
+    buf[n] = '\0';
     cpus = fallback;
+    line = buf;
 
-    while (fgets(line, sizeof(line), fp) != NULL) {
-        nl = strchr(line, '\n');
-        if (nl != NULL) {
-            *nl = '\0';
+    while (*line != '\0') {
+        next = (u_char *) ngx_strchr(line, '\n');
+        if (next != NULL) {
+            *next = '\0';
         }
 
-        c1 = strchr(line, ':');
-        if (c1 == NULL) {
-            continue;
-        }
+        c1 = (u_char *) ngx_strchr(line, ':');
+        if (c1 != NULL) {
+            ctrl = c1 + 1;
+            c2 = (u_char *) ngx_strchr(ctrl, ':');
+            if (c2 != NULL) {
+                *c2 = '\0';
+                cg = c2 + 1;
 
-        ctrl = c1 + 1;
-        c2 = strchr(ctrl, ':');
-        if (c2 == NULL) {
-            continue;
-        }
+                if (ctrl[0] == '\0' && cg[0] == '/') {
+                    if (ngx_strcmp(cg, "/") == 0) {
+                        ngx_snprintf(path, sizeof(path),
+                                     "/sys/fs/cgroup/cpu.max%Z");
+                    } else {
+                        ngx_snprintf(path, sizeof(path),
+                                     "/sys/fs/cgroup%s/cpu.max%Z", cg);
+                    }
 
-        *c2 = '\0';
-        cg = c2 + 1;
+                    cfd = ngx_open_file(path, NGX_FILE_RDONLY, NGX_FILE_OPEN, 0);
+                    if (cfd != NGX_INVALID_FILE) {
+                        cn = ngx_read_fd(cfd, cval, sizeof(cval) - 1);
+                        (void) ngx_close_file(cfd);
 
-        if (ctrl[0] == '\0' && cg[0] == '/') {
-            if (strcmp(cg, "/") == 0) {
-                snprintf(path, sizeof(path), "/sys/fs/cgroup/cpu.max");
-            } else {
-                snprintf(path, sizeof(path), "/sys/fs/cgroup%s/cpu.max", cg);
-            }
+                        if (cn > 0) {
+                            cval[cn] = '\0';
 
-            FILE *cfp = fopen(path, "r");
-            if (cfp != NULL) {
-                char qbuf[64];
+                            qtok = cval;
+                            while (*qtok == ' ' || *qtok == '\t'
+                                   || *qtok == '\n' || *qtok == '\r')
+                            {
+                                qtok++;
+                            }
 
-                if (fscanf(cfp, "%63s %lld", qbuf, &period) == 2
-                    && strcmp(qbuf, "max") != 0 && period > 0)
-                {
-                    quota = strtoll(qbuf, NULL, 10);
-                    if (quota > 0) {
+                            qend = qtok;
+                            while (*qend != '\0' && *qend != ' '
+                                   && *qend != '\t' && *qend != '\n'
+                                   && *qend != '\r')
+                            {
+                                qend++;
+                            }
+
+                            if ((size_t) (qend - qtok) > 0
+                                && !((size_t) (qend - qtok) == 3
+                                     && ngx_strncmp(qtok, "max", 3) == 0))
+                            {
+                                quota = ngx_atoof(qtok, (size_t) (qend - qtok));
+
+                                ptok = qend;
+                                while (*ptok == ' ' || *ptok == '\t') {
+                                    ptok++;
+                                }
+
+                                pend = ptok;
+                                while (*pend != '\0' && *pend != ' '
+                                       && *pend != '\t' && *pend != '\n'
+                                       && *pend != '\r')
+                                {
+                                    pend++;
+                                }
+
+                                period = ngx_atoof(ptok,
+                                                   (size_t) (pend - ptok));
+
+                                if (quota != NGX_ERROR && quota > 0
+                                    && period != NGX_ERROR && period > 0)
+                                {
+                                    cpus = (quota + period - 1) / period;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                } else if (ngx_strstr(ctrl, "cpu") != NULL && cg[0] == '/') {
+                    ngx_snprintf(path, sizeof(path),
+                                 "/sys/fs/cgroup/%s%s/cpu.cfs_quota_us%Z",
+                                 ctrl, cg);
+                    ngx_snprintf(p_path, sizeof(p_path),
+                                 "/sys/fs/cgroup/%s%s/cpu.cfs_period_us%Z",
+                                 ctrl, cg);
+
+                    if (ngx_cgroup_read_ll(path, &quota) == NGX_OK
+                        && ngx_cgroup_read_ll(p_path, &period) == NGX_OK)
+                    {
                         cpus = (quota + period - 1) / period;
-                        fclose(cfp);
                         break;
                     }
                 }
-                fclose(cfp);
-            }
-
-        } else if (strstr(ctrl, "cpu") != NULL && cg[0] == '/') {
-            snprintf(path, sizeof(path),
-                     "/sys/fs/cgroup/%s%s/cpu.cfs_quota_us", ctrl, cg);
-            snprintf(p_path, sizeof(p_path),
-                     "/sys/fs/cgroup/%s%s/cpu.cfs_period_us", ctrl, cg);
-
-            if (ngx_cgroup_read_ll(path, &quota) == NGX_OK
-                && ngx_cgroup_read_ll(p_path, &period) == NGX_OK)
-            {
-                cpus = (quota + period - 1) / period;
-                break;
             }
         }
-    }
 
-    fclose(fp);
+        if (next == NULL) {
+            break;
+        }
+        line = next + 1;
+    }
 
     if (cpus < 1) {
         cpus = 1;
